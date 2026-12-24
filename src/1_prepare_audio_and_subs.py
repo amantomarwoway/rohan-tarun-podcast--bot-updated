@@ -1,3 +1,4 @@
+
 #!/usr/bin/env python3
 """Prepare a two-speaker podcast timeline from a UTF-8 dialogue text file."""
 
@@ -37,7 +38,68 @@ VOICE_CONFIG = (
 )
 
 PIPELINE = None
+ASR_MODEL = None
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
+
+
+def get_asr_model():
+    """Load a multilingual CPU speech recognizer for audio-driven sticker selection."""
+    global ASR_MODEL
+
+    if ASR_MODEL is not None:
+        return ASR_MODEL
+
+    try:
+        from faster_whisper import WhisperModel
+    except ImportError:
+        log("[stickers] Installing Faster-Whisper for audio transcription...")
+        subprocess.check_call([
+            sys.executable, "-m", "pip", "install",
+            "--disable-pip-version-check", "faster-whisper==1.1.1",
+        ])
+        from faster_whisper import WhisperModel
+
+    model_dir = TEMP_DIR / "whisper_models"
+    model_dir.mkdir(parents=True, exist_ok=True)
+
+    log("[stickers] Loading multilingual Whisper base model on CPU...")
+    ASR_MODEL = WhisperModel(
+        "base",
+        device="cpu",
+        compute_type="int8",
+        download_root=str(model_dir),
+    )
+    return ASR_MODEL
+
+
+def transcribe_audio_for_stickers(audio_path: Path) -> str:
+    """Understand the generated speech audio; translate Hindi/Hinglish to English."""
+    if not audio_path.is_file():
+        raise FileNotFoundError(f"Sticker-analysis audio missing: {audio_path}")
+
+    model = get_asr_model()
+    segments, info = model.transcribe(
+        str(audio_path),
+        task="translate",
+        beam_size=3,
+        vad_filter=True,
+    )
+    transcript = " ".join(
+        segment.text.strip()
+        for segment in segments
+        if segment.text and segment.text.strip()
+    ).strip()
+
+    if not transcript:
+        log(f"[stickers] No speech recognized in {audio_path.name}; skipping assets.")
+        return ""
+
+    log(
+        f"[stickers] Audio understood "
+        f"(language={info.language}, probability={info.language_probability:.2f}): "
+        f"{transcript[:300]}"
+    )
+    return transcript
 
 
 def log(message: str) -> None:
@@ -179,11 +241,18 @@ def discover_assets() -> list[dict[str, str]]:
 
 
 def match_assets(
-    dialogue: str,
+    audio_path: Path,
     assets: list[dict[str, str]],
 ) -> list[dict[str, str]]:
-    """Match asset filename concepts against dialogue words and phrases."""
-    normalized_text = f" {normalize(dialogue)} "
+    """Select stickers from the meaning recognized in the generated speech audio."""
+    if not assets:
+        return []
+
+    audio_transcript = transcribe_audio_for_stickers(audio_path)
+    if not audio_transcript:
+        return []
+
+    normalized_text = f" {normalize(audio_transcript)} "
     words = set(normalized_text.split())
     matches = []
 
@@ -197,17 +266,21 @@ def match_assets(
         )
 
         fuzzy = False
-
-        if not exact_phrase and not exact_tokens:
-            for token in key_words:
-                if len(token) >= 5:
-                    if any(
-                        len(word) >= 5
-                        and SequenceMatcher(None, token, word).ratio() >= 0.88
+        if key_words and not exact_phrase and not exact_tokens:
+            # For multi-word filenames, require every concept word to match;
+            # one coincidental word must not trigger an unrelated sticker.
+            fuzzy = all(
+                token in words
+                or (
+                    len(token) >= 4
+                    and any(
+                        len(word) >= 4
+                        and SequenceMatcher(None, token, word).ratio() >= 0.86
                         for word in words
-                    ):
-                        fuzzy = True
-                        break
+                    )
+                )
+                for token in key_words
+            )
 
         if exact_phrase or exact_tokens or fuzzy:
             matches.append({
@@ -215,6 +288,10 @@ def match_assets(
                 "path": asset["path"],
             })
 
+    log(
+        f"[stickers] Audio-based asset matches: "
+        f"{len(matches)}/{len(assets)}"
+    )
     return matches
 
 
@@ -444,7 +521,7 @@ def main() -> None:
             "duration": round(duration, 6),
             "start": round(cursor, 6),
             "end": round(cursor + duration, 6),
-            "assets": match_assets(dialogue_text, assets),
+            "assets": match_assets(mp3_path, assets),
         })
 
         cursor += duration
