@@ -198,24 +198,23 @@ def build_speech_segment(
         "-i", str(lip_path),
     ]
 
-    # Find the first available matched asset for this dialogue.
-    asset_path = None
-
+    # Keep every valid audio-selected sticker; display them sequentially on the TV.
+    asset_paths = []
     for asset in segment.get("assets", []):
         candidate = ROOT / asset.get("path", "")
+        if candidate.is_file() and candidate.suffix.lower() in {
+            ".png", ".jpg", ".jpeg", ".webp"
+        }:
+            asset_paths.append(candidate)
 
-        if candidate.is_file():
-            asset_path = candidate
-            break
-
-    has_asset = asset_path is not None
-
-    if has_asset:
+    for asset_path in asset_paths:
         command.extend([
             "-loop", "1",
             "-framerate", str(FPS),
             "-i", str(asset_path),
         ])
+
+    has_assets = bool(asset_paths)
 
     filters = []
 
@@ -239,35 +238,51 @@ def build_speech_segment(
         "eof_action=pass:shortest=0[withface]"
     )
 
-    if has_asset:
-        fade_duration = min(
-            0.45,
-            max(0.10, duration / 4),
-        )
+    if has_assets:
+        current_video = "withface"
+        display_duration = duration / len(asset_paths)
 
-        fade_out_start = max(
-            0.0,
-            duration - fade_duration,
-        )
+        for asset_index, asset_path in enumerate(asset_paths):
+            input_index = 3 + asset_index
+            start_time = asset_index * display_duration
+            end_time = (
+                duration
+                if asset_index == len(asset_paths) - 1
+                else (asset_index + 1) * display_duration
+            )
+            slot_duration = max(0.01, end_time - start_time)
+            fade_duration = min(0.45, max(0.10, slot_duration / 4))
+            fade_out_start = max(0.0, slot_duration - fade_duration)
 
-        filters.append(
-            f"[3:v]scale={TV_W}:{TV_H}:"
-            "force_original_aspect_ratio=decrease,"
-            f"pad={TV_W}:{TV_H}:(ow-iw)/2:(oh-ih)/2:"
-            "color=black@0,"
-            "format=rgba,"
-            f"fade=t=in:st=0:d={fade_duration:.3f}:alpha=1,"
-            f"fade=t=out:st={fade_out_start:.3f}:"
-            f"d={fade_duration:.3f}:alpha=1,"
-            f"trim=duration={duration:.6f},"
-            "setpts=PTS-STARTPTS[asset]"
-        )
+            asset_label = f"sticker{asset_index}"
+            output_label = (
+                "vout"
+                if asset_index == len(asset_paths) - 1
+                else f"withsticker{asset_index}"
+            )
 
-        filters.append(
-            f"[withface][asset]overlay="
-            f"x={TV_X}:y={TV_Y}:"
-            "eof_action=pass:shortest=0[vout]"
-        )
+            filters.append(
+                f"[{input_index}:v]scale={TV_W}:{TV_H}:"
+                "force_original_aspect_ratio=decrease,"
+                f"pad={TV_W}:{TV_H}:(ow-iw)/2:(oh-ih)/2:"
+                "color=black@0,"
+                "format=rgba,"
+                f"fade=t=in:st=0:d={fade_duration:.3f}:alpha=1,"
+                f"fade=t=out:st={fade_out_start:.3f}:"
+                f"d={fade_duration:.3f}:alpha=1,"
+                f"trim=duration={slot_duration:.6f},"
+                f"setpts=PTS-STARTPTS+{start_time:.6f}/TB[{asset_label}]"
+            )
+
+            filters.append(
+                f"[{current_video}][{asset_label}]overlay="
+                f"x={TV_X}:y={TV_Y}:"
+                f"eof_action=pass:shortest=0:"
+                f"enable='between(t,{start_time:.6f},{end_time:.6f})'"
+                f"[{output_label}]"
+            )
+
+            current_video = output_label
 
     else:
         filters.append(
@@ -329,7 +344,8 @@ def concatenate_segments(
 
     for path in segment_paths:
         escaped = str(path.resolve()).replace(
-            "'", "'\\''"
+            "'",
+            "'\\''"
         )
         lines.append(f"file '{escaped}'")
 
