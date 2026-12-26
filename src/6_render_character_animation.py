@@ -1,7 +1,3 @@
-**Complete updated file — `src/6_render_character_animation.py`**
-
-Purani file ko poora replace karke ye code paste karo:
-
 ```python
 #!/usr/bin/env python3
 """Render CPU-only 2D character movement from MediaPipe pose landmarks."""
@@ -30,7 +26,6 @@ WIDTH = 2048
 HEIGHT = 1156
 VIDEO_CODEC = "libx264"
 
-# Conservative 2D movement limits. These are pixels in the output frame.
 MAX_ELBOW_MOVE = 13.0
 MAX_WRIST_MOVE = 23.0
 ARM_INFLUENCE_RADIUS = 105.0
@@ -62,8 +57,6 @@ def scaled_landmarks(
     source_width: int,
     source_height: int,
 ) -> dict[str, tuple[float, float]]:
-    """Convert Step 4 source-image pixel landmarks to output coordinates."""
-
     points = info.get("pose_landmarks", {})
     result: dict[str, tuple[float, float]] = {}
 
@@ -94,7 +87,10 @@ def load_character_layers(
     source_width = int(rigs["width"])
     source_height = int(rigs["height"])
 
-    if background_source.shape[1] != source_width or background_source.shape[0] != source_height:
+    if (
+        background_source.shape[1] != source_width
+        or background_source.shape[0] != source_height
+    ):
         raise RuntimeError(
             "Clean background dimensions do not match rig metadata."
         )
@@ -104,7 +100,10 @@ def load_character_layers(
     original_path = ROOT / rigs.get("source", "input/studio_bg.jpg")
     original_source = load_image(original_path)
 
-    if original_source.shape[1] != source_width or original_source.shape[0] != source_height:
+    if (
+        original_source.shape[1] != source_width
+        or original_source.shape[0] != source_height
+    ):
         raise RuntimeError(
             "Studio image dimensions do not match rig metadata."
         )
@@ -115,7 +114,9 @@ def load_character_layers(
     for slot in (0, 1):
         info = rigs.get("characters", {}).get(str(slot))
         if not info:
-            raise RuntimeError(f"Rig metadata missing for speaker slot {slot}")
+            raise RuntimeError(
+                f"Rig metadata missing for speaker slot {slot}"
+            )
 
         mask_path = ROOT / info["mask"]
         mask = load_image(mask_path, cv2.IMREAD_GRAYSCALE)
@@ -156,8 +157,6 @@ def gesture_direction(
     intent: str,
     energy: float,
 ) -> tuple[float, float]:
-    """Return a restrained gesture direction for the active speaker."""
-
     phase = frame_index / FPS
     energy = max(0.0, min(1.0, energy))
 
@@ -172,11 +171,19 @@ def gesture_direction(
     }
 
     intent_gain = 1.0 if intent.lower() in emphasis_intents else 0.55
-    pulse = 0.5 + 0.5 * math.sin(phase * 2.0 * math.pi * 0.72)
-    strength = smooth_pulse(energy) * intent_gain * (0.35 + 0.65 * pulse)
+    pulse = 0.5 + 0.5 * math.sin(
+        phase * 2.0 * math.pi * 0.72
+    )
+    strength = (
+        smooth_pulse(energy)
+        * intent_gain
+        * (0.35 + 0.65 * pulse)
+    )
 
-    # Alternate the preferred outward direction between the two characters.
-    horizontal = math.sin(phase * 2.0 * math.pi * 0.38 + slot * math.pi)
+    horizontal = math.sin(
+        phase * 2.0 * math.pi * 0.38 + slot * math.pi
+    )
+
     vertical = -0.55 if intent.lower() in {
         "question", "shock", "excited", "emphasis"
     } else -0.25
@@ -192,11 +199,7 @@ def apply_local_joint_warp(
     dx: float,
     dy: float,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Apply a small local displacement around one elbow and wrist.
-
-    This is a 2D image warp, not a 3D skeletal rig. The head and face region
-    are deliberately excluded to protect the fixed Wav2Lip overlay.
-    """
+    """Apply a restrained 2D displacement around one elbow and wrist."""
 
     shoulder = pose.get(f"{side}_shoulder")
     elbow = pose.get(f"{side}_elbow")
@@ -209,7 +212,6 @@ def apply_local_joint_warp(
     elbow_x, elbow_y = elbow
     wrist_x, wrist_y = wrist
 
-    # Ignore implausible or out-of-frame landmarks.
     points = (shoulder, elbow, wrist)
     if any(
         x < 0 or x >= WIDTH or y < 0 or y >= HEIGHT
@@ -217,17 +219,24 @@ def apply_local_joint_warp(
     ):
         return image, alpha
 
-    # The shoulder is an anchor. Only the lower arm region is displaced.
     radius = ARM_INFLUENCE_RADIUS
-    x_min = max(0, int(min(shoulder_x, elbow_x, wrist_x) - radius))
-    x_max = min(WIDTH, int(max(shoulder_x, elbow_x, wrist_x) + radius))
-    y_min = max(0, int(min(shoulder_y, elbow_y, wrist_y) - radius))
-    y_max = min(HEIGHT, int(max(shoulder_y, elbow_y, wrist_y) + radius))
+
+    x_min = max(
+        0, int(min(shoulder_x, elbow_x, wrist_x) - radius)
+    )
+    x_max = min(
+        WIDTH, int(max(shoulder_x, elbow_x, wrist_x) + radius)
+    )
+    y_min = max(
+        0, int(min(shoulder_y, elbow_y, wrist_y) - radius)
+    )
+    y_max = min(
+        HEIGHT, int(max(shoulder_y, elbow_y, wrist_y) + radius)
+    )
 
     if x_max - x_min < 4 or y_max - y_min < 4:
         return image, alpha
 
-    # Keep the head/face area fixed. The warp starts below the shoulder line.
     safe_top = max(0, int(shoulder_y - 12))
     y_min = max(y_min, safe_top)
 
@@ -238,12 +247,12 @@ def apply_local_joint_warp(
     roi_alpha = alpha[y_min:y_max, x_min:x_max]
 
     roi_h, roi_w = roi_alpha.shape
+
     grid_x, grid_y = np.meshgrid(
         np.arange(roi_w, dtype=np.float32) + x_min,
         np.arange(roi_h, dtype=np.float32) + y_min,
     )
 
-    # A small gesture moves elbow and wrist progressively more than shoulder.
     elbow_dx = dx * MAX_ELBOW_MOVE
     elbow_dy = dy * MAX_ELBOW_MOVE
     wrist_dx = dx * MAX_WRIST_MOVE
@@ -266,21 +275,27 @@ def apply_local_joint_warp(
         ) / denominator
     ).astype(np.float32)
 
-    # Combine local influences without allowing excessive displacement.
-    total_weight = np.maximum(1.0, elbow_weight + wrist_weight)
+    total_weight = np.maximum(
+        1.0,
+        elbow_weight + wrist_weight,
+    )
+
     displacement_x = (
-        elbow_weight * elbow_dx + wrist_weight * wrist_dx
-    ) / total_weight
-    displacement_y = (
-        elbow_weight * elbow_dy + wrist_weight * wrist_dy
+        elbow_weight * elbow_dx
+        + wrist_weight * wrist_dx
     ) / total_weight
 
-    # Inverse mapping for cv2.remap.
+    displacement_y = (
+        elbow_weight * elbow_dy
+        + wrist_weight * wrist_dy
+    ) / total_weight
+
     map_x = (
         np.arange(roi_w, dtype=np.float32)[None, :]
         + np.zeros((roi_h, 1), dtype=np.float32)
         - displacement_x
     )
+
     map_y = (
         np.arange(roi_h, dtype=np.float32)[:, None]
         + np.zeros((1, roi_w), dtype=np.float32)
@@ -334,19 +349,25 @@ def transform_layer(
     active = slot == speaker_slot
     listener = slot == listener_slot
 
-    # Low-amplitude torso breathing. Face is protected by a body-only mask.
     breathing = (
         math.sin(phase * 2.0 * math.pi * 0.42 + slot)
         * BODY_BREATHING_PIXELS
     )
 
-    body_mask = np.zeros((HEIGHT, WIDTH), dtype=np.float32)
+    body_mask = np.zeros(
+        (HEIGHT, WIDTH),
+        dtype=np.float32,
+    )
 
     shoulder_points = [
         pose.get("left_shoulder"),
         pose.get("right_shoulder"),
     ]
-    valid_shoulders = [p for p in shoulder_points if p is not None]
+
+    valid_shoulders = [
+        point for point in shoulder_points
+        if point is not None
+    ]
 
     if valid_shoulders:
         shoulder_y = min(point[1] for point in valid_shoulders)
@@ -355,25 +376,37 @@ def transform_layer(
         body_start = int(HEIGHT * 0.40)
 
     body_mask[body_start:, :] = 1.0
-    body_mask = cv2.GaussianBlur(body_mask, (0, 0), 18.0)
+    body_mask = cv2.GaussianBlur(
+        body_mask,
+        (0, 0),
+        18.0,
+    )
 
     translate_y = breathing
 
     if active:
         translate_y += (
             math.sin(phase * 2.0 * math.pi * 1.15)
-            * (0.5 + max(0.0, min(1.0, energy)) * 1.2)
+            * (
+                0.5
+                + max(0.0, min(1.0, energy)) * 1.2
+            )
         )
+
     elif listener:
         reaction_intents = {
-            "question", "agreement", "shock", "emphasis", "excited"
+            "question",
+            "agreement",
+            "shock",
+            "emphasis",
+            "excited",
         }
+
         if intent.lower() in reaction_intents:
             translate_y += math.sin(
                 phase * 2.0 * math.pi * 0.72
             ) * 1.3
 
-    # Translate only the body portion, not the Wav2Lip face area.
     translate_matrix = np.float32([
         [1.0, 0.0, 0.0],
         [0.0, 1.0, translate_y],
@@ -396,8 +429,8 @@ def transform_layer(
         borderValue=0,
     )
 
-    # Blend the body translation with the unchanged face/head region.
     body_alpha = body_mask[:, :, None]
+
     image = (
         image.astype(np.float32) * (1.0 - body_alpha)
         + moved_image.astype(np.float32) * body_alpha
@@ -408,7 +441,6 @@ def transform_layer(
         + moved_alpha * body_mask
     )
 
-    # Speaker gestures are derived from detected shoulder/elbow/wrist points.
     if active:
         direction_x, direction_y = gesture_direction(
             slot,
@@ -418,8 +450,8 @@ def transform_layer(
         )
 
         for side in ("left", "right"):
-            # Alternate arm emphasis so both arms do not move identically.
             side_factor = 1.0 if side == "left" else 0.72
+
             image, alpha = apply_local_joint_warp(
                 image,
                 alpha,
@@ -445,6 +477,7 @@ def composite(
     intent = str(animation.get("intent", "statement"))
 
     rms_values = animation.get("rms", [])
+
     if isinstance(rms_values, list) and rms_values:
         energy = float(
             rms_values[min(frame_index, len(rms_values) - 1)]
@@ -463,6 +496,7 @@ def composite(
         )
 
         alpha = moved_alpha[:, :, None]
+
         result = (
             result * (1.0 - alpha)
             + moved_image.astype(np.float32) * alpha
@@ -481,10 +515,15 @@ def render_segment(
     duration = float(segment.get("duration", 0.0))
 
     if duration <= 0:
-        raise ValueError(f"Invalid duration in segment {index}: {duration}")
+        raise ValueError(
+            f"Invalid duration in segment {index}: {duration}"
+        )
 
     animation = segment.get("animation", {})
-    frame_count = max(1, int(math.ceil(duration * FPS)))
+    frame_count = max(
+        1,
+        int(math.ceil(duration * FPS)),
+    )
 
     command = [
         "ffmpeg", "-y",
@@ -524,7 +563,13 @@ def render_segment(
             process.stdin.write(frame.tobytes())
 
         process.stdin.close()
-        stderr = process.stderr.read() if process.stderr else b""
+
+        stderr = (
+            process.stderr.read()
+            if process.stderr
+            else b""
+        )
+
         return_code = process.wait()
 
         if return_code != 0:
@@ -540,7 +585,9 @@ def render_segment(
         raise
 
     if not output_path.is_file() or output_path.stat().st_size == 0:
-        raise RuntimeError(f"Animation video was not created: {output_path}")
+        raise RuntimeError(
+            f"Animation video was not created: {output_path}"
+        )
 
     log(
         f"[animation] segment={index} "
@@ -556,15 +603,25 @@ def main() -> None:
                 f"Required animation input missing: {path}"
             )
 
-    rigs = json.loads(RIG_PATH.read_text(encoding="utf-8"))
-    timeline = json.loads(ANIMATION_PATH.read_text(encoding="utf-8"))
+    rigs = json.loads(
+        RIG_PATH.read_text(encoding="utf-8")
+    )
+
+    timeline = json.loads(
+        ANIMATION_PATH.read_text(encoding="utf-8")
+    )
 
     if len(rigs.get("characters", {})) != 2:
-        raise RuntimeError("Exactly two character rigs are required.")
+        raise RuntimeError(
+            "Exactly two character rigs are required."
+        )
 
     segments = timeline.get("segments", [])
+
     if not segments:
-        raise RuntimeError("Animation timeline contains no segments.")
+        raise RuntimeError(
+            "Animation timeline contains no segments."
+        )
 
     background, layers = load_character_layers(rigs)
 
@@ -595,14 +652,19 @@ def main() -> None:
             output_path,
         )
 
-    log(f"[done] Character animation segments: {OUTPUT_DIR}")
+    log(
+        f"[done] Character animation segments: {OUTPUT_DIR}"
+    )
 
 
 if __name__ == "__main__":
     try:
         main()
     except Exception as exc:
-        print(f"[fatal] {exc}", file=sys.stderr, flush=True)
+        print(
+            f"[fatal] {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
         raise
 ```
-
