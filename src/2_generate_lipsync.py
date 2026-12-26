@@ -1,15 +1,15 @@
-
 #!/usr/bin/env python3
-"""Generate fresh Wav2Lip clips from both characters in studio_bg.jpg."""
+"""Generate or reuse Wav2Lip clips using verified input fingerprints."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
-import shutil
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 from PIL import Image
 
@@ -19,28 +19,66 @@ STUDIO_BG = ROOT / "input" / "studio_bg.jpg"
 TIMELINE = ROOT / "temp" / "timeline.json"
 FACE_DIR = ROOT / "temp" / "faces"
 LIPSYNC_DIR = ROOT / "temp" / "lipsync"
+CACHE_MANIFEST = LIPSYNC_DIR / "cache_manifest.json"
 
 WAV2LIP_DIR = Path(
     os.environ.get("WAV2LIP_DIR", str(ROOT / "Wav2Lip"))
 ).resolve()
 
-# Reference resolution for the original face coordinates.
 REFERENCE_WIDTH = 2048
 REFERENCE_HEIGHT = 1156
 
-# Face regions at reference resolution.
-# Format: (left, top, right, bottom).
 FACE_REGIONS = {
-    0: (370, 335, 720, 680),       # First speaker: left character
-    1: (1410, 335, 1770, 680),    # Second speaker: right character
+    0: (370, 335, 720, 680),
+    1: (1410, 335, 1770, 680),
 }
+
+LIPSYNC_CACHE_VERSION = "wav2lip-cache-v2"
+
+
+def log(message: str) -> None:
+    print(message, flush=True)
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def load_manifest() -> dict[str, Any]:
+    if not CACHE_MANIFEST.is_file():
+        return {"version": LIPSYNC_CACHE_VERSION, "entries": {}}
+
+    try:
+        data = json.loads(CACHE_MANIFEST.read_text(encoding="utf-8"))
+        if data.get("version") != LIPSYNC_CACHE_VERSION:
+            return {"version": LIPSYNC_CACHE_VERSION, "entries": {}}
+        if not isinstance(data.get("entries"), dict):
+            return {"version": LIPSYNC_CACHE_VERSION, "entries": {}}
+        return data
+    except (OSError, json.JSONDecodeError):
+        log("[cache] Lip-sync manifest invalid; rebuilding it.")
+        return {"version": LIPSYNC_CACHE_VERSION, "entries": {}}
+
+
+def save_manifest(manifest: dict[str, Any]) -> None:
+    LIPSYNC_DIR.mkdir(parents=True, exist_ok=True)
+    temporary = CACHE_MANIFEST.with_suffix(".tmp")
+    temporary.write_text(
+        json.dumps(manifest, indent=2),
+        encoding="utf-8",
+    )
+    temporary.replace(CACHE_MANIFEST)
 
 
 def run_command(
     command: list[str],
     cwd: Path | None = None,
 ) -> None:
-    print("[cmd]", " ".join(map(str, command)), flush=True)
+    log("[cmd] " + " ".join(map(str, command)))
 
     result = subprocess.run(
         command,
@@ -72,7 +110,7 @@ def validate_installation() -> None:
     missing = [
         str(path)
         for path in required
-        if not path.is_file()
+        if not path.is_file() or path.stat().st_size == 0
     ]
 
     if missing:
@@ -89,7 +127,6 @@ def scale_face_region(
     width: int,
     height: int,
 ) -> tuple[int, int, int, int]:
-
     x1, y1, x2, y2 = region
 
     scaled = (
@@ -129,30 +166,20 @@ def prepare_face_crops() -> dict[int, Path]:
             f"Invalid studio image dimensions: {width}x{height}"
         )
 
-    # Automatically adapt coordinates to the actual image size.
     scale_x = width / REFERENCE_WIDTH
     scale_y = height / REFERENCE_HEIGHT
 
-    print(
-        f"[image] Actual dimensions: {width}x{height}",
-        flush=True,
-    )
-
-    print(
+    log(f"[image] Actual dimensions: {width}x{height}")
+    log(
         f"[image] Coordinate scaling: "
-        f"x={scale_x:.6f}, y={scale_y:.6f}",
-        flush=True,
+        f"x={scale_x:.6f}, y={scale_y:.6f}"
     )
 
-    FACE_DIR.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
+    FACE_DIR.mkdir(parents=True, exist_ok=True)
 
     crops: dict[int, Path] = {}
 
     for slot, original_region in FACE_REGIONS.items():
-
         scaled_region = scale_face_region(
             original_region,
             scale_x,
@@ -162,13 +189,8 @@ def prepare_face_crops() -> dict[int, Path]:
         )
 
         crop_path = FACE_DIR / f"speaker_{slot}.png"
-
         face_crop = image.crop(scaled_region)
-
-        face_crop.save(
-            crop_path,
-            format="PNG",
-        )
+        face_crop.save(crop_path, format="PNG")
 
         if not crop_path.is_file() or crop_path.stat().st_size == 0:
             raise RuntimeError(
@@ -177,13 +199,10 @@ def prepare_face_crops() -> dict[int, Path]:
 
         crops[slot] = crop_path
 
-        print(
+        log(
             f"[face] speaker_slot={slot} "
-            f"original_region={original_region} "
-            f"scaled_region={scaled_region} "
-            f"crop_size={face_crop.size} "
-            f"output={crop_path}",
-            flush=True,
+            f"region={scaled_region} "
+            f"crop_size={face_crop.size}"
         )
 
     image.close()
@@ -201,16 +220,14 @@ def generate_lipsync(
     audio_path: Path,
     output_path: Path,
 ) -> None:
-
     if not face_path.is_file():
-        raise FileNotFoundError(
-            f"Face crop missing: {face_path}"
-        )
+        raise FileNotFoundError(f"Face crop missing: {face_path}")
 
     if not audio_path.is_file():
-        raise FileNotFoundError(
-            f"Audio file missing: {audio_path}"
-        )
+        raise FileNotFoundError(f"Audio file missing: {audio_path}")
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.unlink(missing_ok=True)
 
     command = [
         sys.executable,
@@ -228,22 +245,118 @@ def generate_lipsync(
         "1",
     ]
 
-    run_command(
-        command,
-        cwd=WAV2LIP_DIR,
-    )
+    run_command(command, cwd=WAV2LIP_DIR)
 
-    if (
-        not output_path.is_file()
-        or output_path.stat().st_size == 0
-    ):
+    if not output_path.is_file() or output_path.stat().st_size == 0:
         raise RuntimeError(
             f"Wav2Lip did not create a valid clip: {output_path}"
         )
 
 
-def main() -> None:
+def media_duration(path: Path) -> float:
+    result = subprocess.run(
+        [
+            "ffprobe",
+            "-v", "error",
+            "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1",
+            str(path),
+        ],
+        capture_output=True,
+        text=True,
+    )
 
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"ffprobe failed for {path}: {result.stderr[-3000:]}"
+        )
+
+    try:
+        duration = float(result.stdout.strip())
+    except ValueError as exc:
+        raise RuntimeError(
+            f"Invalid media duration for {path}"
+        ) from exc
+
+    if duration <= 0:
+        raise RuntimeError(f"Non-positive media duration: {path}")
+
+    return duration
+
+
+def validate_lipsync_video(
+    path: Path,
+    expected_audio_duration: float,
+) -> bool:
+    if not path.is_file() or path.stat().st_size == 0:
+        return False
+
+    result = subprocess.run(
+        [
+            "ffprobe",
+            "-v", "error",
+            "-select_streams", "v:0",
+            "-show_entries", "stream=codec_type,width,height",
+            "-of", "json",
+            str(path),
+        ],
+        capture_output=True,
+        text=True,
+    )
+
+    if result.returncode != 0:
+        return False
+
+    try:
+        data = json.loads(result.stdout)
+        streams = data.get("streams", [])
+        if not streams:
+            return False
+
+        if int(streams[0].get("width", 0)) <= 0:
+            return False
+        if int(streams[0].get("height", 0)) <= 0:
+            return False
+
+        actual_duration = media_duration(path)
+
+        # Wav2Lip output should cover almost all of its source speech.
+        if actual_duration < expected_audio_duration - 0.75:
+            log(
+                f"[cache] Clip too short: {actual_duration:.2f}s "
+                f"for {expected_audio_duration:.2f}s audio."
+            )
+            return False
+
+        return True
+
+    except (ValueError, KeyError, TypeError, json.JSONDecodeError):
+        return False
+    except Exception as exc:
+        log(f"[cache] Video validation error: {exc}")
+        return False
+
+
+def lipsync_signature(
+    audio_path: Path,
+    face_path: Path,
+    slot: int,
+) -> str:
+    payload = {
+        "version": LIPSYNC_CACHE_VERSION,
+        "audio_sha256": sha256_file(audio_path),
+        "face_sha256": sha256_file(face_path),
+        "speaker_slot": slot,
+        "model": "wav2lip_gan",
+        "resize_factor": 1,
+        "nosmooth": True,
+    }
+
+    encoded = json.dumps(payload, sort_keys=True)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def main() -> None:
     if not TIMELINE.is_file():
         raise FileNotFoundError(
             f"Timeline missing: {TIMELINE}. Run Step 1 first."
@@ -251,22 +364,8 @@ def main() -> None:
 
     validate_installation()
 
-    # Remove previous outputs to ensure fresh generation.
-    if LIPSYNC_DIR.exists():
-        shutil.rmtree(LIPSYNC_DIR)
-
-    if FACE_DIR.exists():
-        shutil.rmtree(FACE_DIR)
-
-    LIPSYNC_DIR.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
-
-    FACE_DIR.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
+    LIPSYNC_DIR.mkdir(parents=True, exist_ok=True)
+    FACE_DIR.mkdir(parents=True, exist_ok=True)
 
     crops = prepare_face_crops()
 
@@ -281,22 +380,22 @@ def main() -> None:
     ]
 
     if not segments:
-        raise ValueError(
-            "Timeline contains no speech segments."
-        )
+        raise ValueError("Timeline contains no speech segments.")
 
-    for position, segment in enumerate(
-        segments,
-        start=1,
-    ):
+    manifest = load_manifest()
+    old_entries = manifest.get("entries", {})
+    new_entries: dict[str, Any] = {}
 
+    generated_count = 0
+    reused_count = 0
+
+    for position, segment in enumerate(segments, start=1):
         index = int(segment["index"])
         slot = int(segment["speaker_slot"])
 
         if slot not in crops:
             raise ValueError(
-                f"Invalid speaker slot {slot} "
-                f"in segment {index}."
+                f"Invalid speaker slot {slot} in segment {index}."
             )
 
         audio_path = ROOT / segment["audio_wav"]
@@ -306,27 +405,82 @@ def main() -> None:
                 f"Speech audio missing: {audio_path}"
             )
 
+        audio_duration = media_duration(audio_path)
+
         output_path = (
             LIPSYNC_DIR
             / f"lip_{index:04d}_slot{slot}.mp4"
         )
 
-        print(
-            f"[lipsync] {position}/{len(segments)} "
-            f"speaker={segment['speaker']} "
-            f"slot={slot}",
-            flush=True,
+        signature = lipsync_signature(
+            audio_path,
+            crops[slot],
+            slot,
         )
 
-        generate_lipsync(
-            crops[slot],
-            audio_path,
-            output_path,
+        cache_key = str(index)
+        old_entry = old_entries.get(cache_key)
+
+        cache_hit = (
+            isinstance(old_entry, dict)
+            and old_entry.get("signature") == signature
+            and old_entry.get("video_sha256") == (
+                sha256_file(output_path)
+                if output_path.is_file()
+                else None
+            )
+            and validate_lipsync_video(
+                output_path,
+                audio_duration,
+            )
         )
+
+        log(
+            f"[lipsync] {position}/{len(segments)} "
+            f"speaker={segment['speaker']} slot={slot}"
+        )
+
+        if cache_hit:
+            reused_count += 1
+            log(f"[cache] Reusing verified clip: {output_path.name}")
+        else:
+            log(
+                f"[cache] Cache miss for segment {index}; "
+                "running Wav2Lip."
+            )
+
+            generate_lipsync(
+                crops[slot],
+                audio_path,
+                output_path,
+            )
+
+            if not validate_lipsync_video(
+                output_path,
+                audio_duration,
+            ):
+                raise RuntimeError(
+                    f"Generated lip-sync video failed validation: "
+                    f"{output_path}"
+                )
+
+            generated_count += 1
 
         segment["lipsync_video"] = str(
             output_path.relative_to(ROOT)
         ).replace("\\", "/")
+
+        new_entries[cache_key] = {
+            "signature": signature,
+            "video_sha256": sha256_file(output_path),
+            "video": output_path.name,
+        }
+
+    # Keep only entries for speech segments in the current script.
+    save_manifest({
+        "version": LIPSYNC_CACHE_VERSION,
+        "entries": new_entries,
+    })
 
     TIMELINE.write_text(
         json.dumps(
@@ -337,10 +491,9 @@ def main() -> None:
         encoding="utf-8",
     )
 
-    print(
-        f"[done] Fresh lip-sync clips generated: "
-        f"{len(segments)}",
-        flush=True,
+    log(
+        f"[done] Lip-sync clips: generated={generated_count}, "
+        f"reused={reused_count}, total={len(segments)}"
     )
 
 
