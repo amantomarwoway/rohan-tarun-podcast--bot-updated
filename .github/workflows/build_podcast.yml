@@ -1,3 +1,4 @@
+```yaml
 name: Build Rohan Tarun Podcast
 
 on:
@@ -61,8 +62,14 @@ jobs:
         run: |
           test -s input/studio_bg.jpg
           test -s input/rohan_tarun_podcast.txt
-          test -d input/assets
-          echo "Studio image, dialogue text and assets directory found."
+
+          if [ -d input/assets ]; then
+            echo "Assets directory found."
+          else
+            echo "Assets directory not found. Continuing without optional assets."
+          fi
+
+          echo "Required input files validated."
 
       # TTS cache is valid only for the exact dialogue, TTS code and dependencies.
       - name: Restore TTS audio cache
@@ -209,3 +216,4 @@ jobs:
             echo "Output is >= 100 MB; skipping repository commit."
             echo "Download it from the workflow artifact."
           fi
+```
