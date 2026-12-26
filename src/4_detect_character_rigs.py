@@ -1,4 +1,3 @@
-
 #!/usr/bin/env python3
 """Extract two character rigs and an inpainted studio background on CPU."""
 
@@ -127,7 +126,6 @@ def extract_pose(
         local_mask, cv2.MORPH_CLOSE, kernel
     )
 
-    # Critical fix: every character mask has full source-image dimensions.
     full_mask = np.zeros(
         (full_height, full_width),
         dtype=np.uint8,
@@ -144,31 +142,48 @@ def extract_face_mesh(
     image: np.ndarray,
     slot: int,
 ) -> list[list[int]]:
+    """FaceMesh is optional; pose and segmentation drive this pipeline."""
     crop, bounds = character_crop(image, slot)
     x1, y1, _, _ = bounds
     height, width = crop.shape[:2]
 
     rgb = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
 
-    with mp.solutions.face_mesh.FaceMesh(
-        static_image_mode=True,
-        max_num_faces=1,
-        refine_landmarks=True,
-        min_detection_confidence=FACE_CONFIDENCE,
-    ) as mesh:
-        result = mesh.process(rgb)
+    try:
+        with mp.solutions.face_mesh.FaceMesh(
+            static_image_mode=True,
+            max_num_faces=1,
+            refine_landmarks=True,
+            min_detection_confidence=FACE_CONFIDENCE,
+        ) as mesh:
+            result = mesh.process(rgb)
 
-    if not result.multi_face_landmarks:
-        raise RuntimeError(
-            f"FaceMesh failed for character slot {slot}."
-        )
+        if not result.multi_face_landmarks:
+            log(
+                f"[warning] FaceMesh did not detect character slot {slot}; "
+                "continuing without face landmarks."
+            )
+            return []
 
-    return [
-        landmark_to_pixel(
-            point, width, height, x1, y1
+        points = [
+            landmark_to_pixel(
+                point, width, height, x1, y1
+            )
+            for point in result.multi_face_landmarks[0].landmark
+        ]
+
+        log(
+            f"[face] Character slot {slot}: "
+            f"{len(points)} face landmarks detected."
         )
-        for point in result.multi_face_landmarks[0].landmark
-    ]
+        return points
+
+    except Exception as exc:
+        log(
+            f"[warning] FaceMesh error for character slot {slot}: "
+            f"{exc}. Continuing without face landmarks."
+        )
+        return []
 
 
 def save_image(path: Path, image: np.ndarray) -> None:
@@ -231,6 +246,8 @@ def main() -> None:
         pose_points, mask = extract_pose(
             crop, bounds, width, height
         )
+
+        # FaceMesh is optional. Pose and mask are still mandatory.
         face_points = extract_face_mesh(image, slot)
 
         if mask.shape != combined_mask.shape:
