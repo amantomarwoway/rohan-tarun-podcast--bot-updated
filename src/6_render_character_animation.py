@@ -1,4 +1,4 @@
-```python
+
 #!/usr/bin/env python3
 """Render CPU-only 2D character movement from MediaPipe pose landmarks."""
 
@@ -667,4 +667,3 @@ if __name__ == "__main__":
             flush=True,
         )
         raise
-```
