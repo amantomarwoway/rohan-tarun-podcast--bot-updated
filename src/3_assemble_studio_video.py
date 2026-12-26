@@ -1,6 +1,6 @@
 
 #!/usr/bin/env python3
-"""Assemble studio background, speaker lip-sync and TV image overlays."""
+"""Assemble animated character backgrounds, Wav2Lip faces and TV stickers."""
 
 from __future__ import annotations
 
@@ -16,26 +16,24 @@ INPUT_DIR = ROOT / "input"
 TEMP_DIR = ROOT / "temp"
 
 SEGMENT_DIR = TEMP_DIR / "segments"
+ANIMATION_DIR = TEMP_DIR / "character_animation"
 TIMELINE_PATH = TEMP_DIR / "timeline.json"
 
 STUDIO_BG = INPUT_DIR / "studio_bg.jpg"
 
 OUTPUT_DIR = ROOT / "output"
 FINAL_OUTPUT = OUTPUT_DIR / "final_podcast.mp4"
-
 CONCAT_LIST = TEMP_DIR / "concat.txt"
 
 FPS = 25
 WIDTH = 2048
 HEIGHT = 1156
 
-# Must exactly match Step 2 face crop coordinates.
 FACE_REGIONS = {
     0: (370, 335, 720, 680),
     1: (1410, 335, 1770, 680),
 }
 
-# Updated TV display area for the supplied studio image.
 TV_X = 680
 TV_Y = 265
 TV_W = 740
@@ -52,11 +50,7 @@ def run_ffmpeg(
     timeout: int = 1800,
 ) -> None:
     log(f"[ffmpeg] {label}")
-
-    log(
-        "[cmd] "
-        + " ".join(shlex.quote(part) for part in command)
-    )
+    log("[cmd] " + " ".join(shlex.quote(p) for p in command))
 
     try:
         result = subprocess.run(
@@ -70,7 +64,7 @@ def run_ffmpeg(
             f"FFmpeg timed out during {label} after {timeout}s."
         ) from exc
 
-    if result.returncode != 0:
+    if result.returncode:
         raise RuntimeError(
             f"FFmpeg failed during {label} "
             f"(exit={result.returncode})\n"
@@ -79,57 +73,55 @@ def run_ffmpeg(
         )
 
 
+def animation_path(segment: dict) -> Path:
+    index = int(segment["index"])
+    return ANIMATION_DIR / f"segment_{index:04d}.mp4"
+
+
 def validate_inputs(timeline: dict) -> None:
     if not STUDIO_BG.is_file():
-        raise FileNotFoundError(
-            f"Studio background missing: {STUDIO_BG}"
-        )
+        raise FileNotFoundError(f"Studio background missing: {STUDIO_BG}")
 
     if not timeline.get("segments"):
         raise ValueError("Timeline contains no segments.")
 
     if len(timeline.get("speakers", [])) != 2:
-        raise ValueError(
-            "Timeline must contain exactly two speakers."
-        )
+        raise ValueError("Timeline must contain exactly two speakers.")
 
     for segment in timeline["segments"]:
-        if segment.get("type") != "speech":
-            continue
-
-        audio_path = ROOT / segment["audio_mp3"]
-        lip_path = ROOT / segment.get("lipsync_video", "")
-
-        if not audio_path.is_file():
+        animated = animation_path(segment)
+        if not animated.is_file() or animated.stat().st_size == 0:
             raise FileNotFoundError(
-                f"Speech audio missing: {audio_path}"
+                f"Animated background missing: {animated}. "
+                "Run Step 6 before Step 3."
             )
 
-        if not lip_path.is_file():
-            raise FileNotFoundError(
-                f"Lip-sync video missing: {lip_path}. "
-                "Run Step 2 first."
-            )
+        if segment.get("type") == "speech":
+            audio_path = ROOT / segment["audio_mp3"]
+            lip_path = ROOT / segment.get("lipsync_video", "")
+
+            if not audio_path.is_file():
+                raise FileNotFoundError(
+                    f"Speech audio missing: {audio_path}"
+                )
+
+            if not lip_path.is_file():
+                raise FileNotFoundError(
+                    f"Lip-sync video missing: {lip_path}. Run Step 2 first."
+                )
 
 
-def build_pause_segment(
-    segment: dict,
-    output_path: Path,
-) -> None:
+def build_pause_segment(segment: dict, output_path: Path) -> None:
     duration = float(segment["duration"])
+    animated = animation_path(segment)
 
     command = [
         "ffmpeg", "-y",
         "-hide_banner", "-loglevel", "error",
-
-        "-loop", "1",
-        "-framerate", str(FPS),
-        "-i", str(STUDIO_BG),
-
+        "-i", str(animated),
         "-f", "lavfi",
         "-t", f"{duration:.6f}",
         "-i", "anullsrc=r=44100:cl=stereo",
-
         "-filter_complex",
         (
             f"[0:v]scale={WIDTH}:{HEIGHT},setsar=1,"
@@ -138,68 +130,52 @@ def build_pause_segment(
             f"[1:a]atrim=duration={duration:.6f},"
             "asetpts=PTS-STARTPTS[a]"
         ),
-
         "-map", "[v]",
         "-map", "[a]",
-
         "-t", f"{duration:.6f}",
         "-r", str(FPS),
-
         "-c:v", "libx264",
         "-preset", "veryfast",
         "-crf", "20",
         "-pix_fmt", "yuv420p",
-
         "-c:a", "aac",
         "-b:a", "192k",
         "-ar", "44100",
         "-ac", "2",
-
         "-movflags", "+faststart",
         str(output_path),
     ]
 
-    run_ffmpeg(
-        command,
-        f"pause segment {segment['index']}",
-    )
+    run_ffmpeg(command, f"pause segment {segment['index']}")
 
 
-def build_speech_segment(
-    segment: dict,
-    output_path: Path,
-) -> None:
+def build_speech_segment(segment: dict, output_path: Path) -> None:
     index = int(segment["index"])
     slot = int(segment["speaker_slot"])
     duration = float(segment["duration"])
 
     if slot not in FACE_REGIONS:
-        raise ValueError(
-            f"Unsupported speaker slot: {slot}"
-        )
+        raise ValueError(f"Unsupported speaker slot: {slot}")
 
     x1, y1, x2, y2 = FACE_REGIONS[slot]
-
     face_width = x2 - x1
     face_height = y2 - y1
 
+    animated = animation_path(segment)
     audio_path = ROOT / segment["audio_mp3"]
     lip_path = ROOT / segment["lipsync_video"]
 
     command = [
         "ffmpeg", "-y",
         "-hide_banner", "-loglevel", "error",
-
-        "-loop", "1",
-        "-framerate", str(FPS),
-        "-i", str(STUDIO_BG),
-
+        "-i", str(animated),
         "-i", str(audio_path),
         "-i", str(lip_path),
     ]
 
-    # Keep every valid audio-selected sticker; display them sequentially on the TV.
+    # Preserve the existing audio-selected sequential sticker behavior.
     asset_paths = []
+
     for asset in segment.get("assets", []):
         candidate = ROOT / asset.get("path", "")
         if candidate.is_file() and candidate.suffix.lower() in {
@@ -214,35 +190,29 @@ def build_speech_segment(
             "-i", str(asset_path),
         ])
 
-    has_assets = bool(asset_paths)
+    filters = [
+        (
+            f"[0:v]scale={WIDTH}:{HEIGHT},setsar=1,"
+            f"fps={FPS},trim=duration={duration:.6f},"
+            "setpts=PTS-STARTPTS[base]"
+        ),
+        (
+            f"[2:v]fps={FPS},"
+            f"scale={face_width}:{face_height},"
+            f"trim=duration={duration:.6f},"
+            "setpts=PTS-STARTPTS[face]"
+        ),
+        (
+            f"[base][face]overlay=x={x1}:y={y1}:"
+            "eof_action=pass:shortest=0[withface]"
+        ),
+    ]
 
-    filters = []
-
-    filters.append(
-        f"[0:v]scale={WIDTH}:{HEIGHT},setsar=1,"
-        f"fps={FPS},trim=duration={duration:.6f},"
-        "setpts=PTS-STARTPTS[base]"
-    )
-
-    filters.append(
-        f"[2:v]fps={FPS},"
-        f"scale={face_width}:{face_height},"
-        f"trim=duration={duration:.6f},"
-        "setpts=PTS-STARTPTS[face]"
-    )
-
-    # Replace only the active character's face region.
-    filters.append(
-        f"[base][face]overlay="
-        f"x={x1}:y={y1}:"
-        "eof_action=pass:shortest=0[withface]"
-    )
-
-    if has_assets:
+    if asset_paths:
         current_video = "withface"
         display_duration = duration / len(asset_paths)
 
-        for asset_index, asset_path in enumerate(asset_paths):
+        for asset_index, _asset_path in enumerate(asset_paths):
             input_index = 3 + asset_index
             start_time = asset_index * display_duration
             end_time = (
@@ -250,6 +220,7 @@ def build_speech_segment(
                 if asset_index == len(asset_paths) - 1
                 else (asset_index + 1) * display_duration
             )
+
             slot_duration = max(0.01, end_time - start_time)
             fade_duration = min(0.45, max(0.10, slot_duration / 4))
             fade_out_start = max(0.0, slot_duration - fade_duration)
@@ -277,7 +248,7 @@ def build_speech_segment(
             filters.append(
                 f"[{current_video}][{asset_label}]overlay="
                 f"x={TV_X}:y={TV_Y}:"
-                f"eof_action=pass:shortest=0:"
+                "eof_action=pass:shortest=0:"
                 f"enable='between(t,{start_time:.6f},{end_time:.6f})'"
                 f"[{output_label}]"
             )
@@ -285,9 +256,7 @@ def build_speech_segment(
             current_video = output_label
 
     else:
-        filters.append(
-            "[withface]null[vout]"
-        )
+        filters.append("[withface]null[vout]")
 
     filters.append(
         "[1:a]aresample=44100:async=1:first_pts=0,"
@@ -298,102 +267,64 @@ def build_speech_segment(
     )
 
     command.extend([
-        "-filter_complex",
-        ";".join(filters),
-
+        "-filter_complex", ";".join(filters),
         "-map", "[vout]",
         "-map", "[aout]",
-
         "-t", f"{duration:.6f}",
         "-r", str(FPS),
-
         "-c:v", "libx264",
         "-preset", "veryfast",
         "-crf", "20",
         "-pix_fmt", "yuv420p",
-
         "-c:a", "aac",
         "-b:a", "192k",
         "-ar", "44100",
         "-ac", "2",
-
         "-movflags", "+faststart",
         str(output_path),
     ])
 
-    run_ffmpeg(
-        command,
-        f"speech segment {index}",
-    )
+    run_ffmpeg(command, f"speech segment {index}")
 
 
-def concatenate_segments(
-    segment_paths: list[Path],
-) -> None:
+def concatenate_segments(segment_paths: list[Path]) -> None:
     if not segment_paths:
-        raise RuntimeError(
-            "No rendered segments available."
-        )
+        raise RuntimeError("No rendered segments available.")
 
-    TEMP_DIR.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
+    TEMP_DIR.mkdir(parents=True, exist_ok=True)
 
     lines = []
-
     for path in segment_paths:
-        escaped = str(path.resolve()).replace(
-            "'",
-            "'\\''"
-        )
+        escaped = str(path.resolve()).replace("'", "'\\''")
         lines.append(f"file '{escaped}'")
 
-    CONCAT_LIST.write_text(
-        "\n".join(lines) + "\n",
-        encoding="utf-8",
-    )
+    CONCAT_LIST.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-    OUTPUT_DIR.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
-
-    command = [
-        "ffmpeg", "-y",
-        "-hide_banner", "-loglevel", "error",
-
-        "-f", "concat",
-        "-safe", "0",
-        "-i", str(CONCAT_LIST),
-
-        "-c", "copy",
-        "-movflags", "+faststart",
-        str(FINAL_OUTPUT),
-    ]
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
     run_ffmpeg(
-        command,
+        [
+            "ffmpeg", "-y",
+            "-hide_banner", "-loglevel", "error",
+            "-f", "concat",
+            "-safe", "0",
+            "-i", str(CONCAT_LIST),
+            "-c", "copy",
+            "-movflags", "+faststart",
+            str(FINAL_OUTPUT),
+        ],
         "final video concatenation",
         timeout=3600,
     )
 
 
-def validate_output(
-    expected_duration: float,
-) -> None:
-    if (
-        not FINAL_OUTPUT.is_file()
-        or FINAL_OUTPUT.stat().st_size == 0
-    ):
-        raise RuntimeError(
-            "Final MP4 was not created or is empty."
-        )
+def validate_output(expected_duration: float) -> None:
+    if not FINAL_OUTPUT.is_file() or FINAL_OUTPUT.stat().st_size == 0:
+        raise RuntimeError("Final MP4 was not created or is empty.")
 
     result = subprocess.run(
         [
-            "ffprobe",
-            "-v", "error",
+            "ffprobe", "-v", "error",
             "-show_entries",
             "format=duration,size:stream=codec_type,width,height",
             "-of", "json",
@@ -403,41 +334,26 @@ def validate_output(
         text=True,
     )
 
-    if result.returncode != 0:
+    if result.returncode:
         raise RuntimeError(
             f"Final video validation failed: {result.stderr}"
         )
 
     data = json.loads(result.stdout)
-
-    actual_duration = float(
-        data.get("format", {}).get("duration", 0)
-    )
-
+    actual_duration = float(data.get("format", {}).get("duration", 0))
     streams = data.get("streams", [])
 
     if actual_duration < expected_duration - 2:
         raise RuntimeError(
-            f"Final video is shorter than expected: "
-            f"{actual_duration:.2f}s / "
-            f"{expected_duration:.2f}s"
+            f"Final video shorter than expected: "
+            f"{actual_duration:.2f}s / {expected_duration:.2f}s"
         )
 
-    if not any(
-        stream.get("codec_type") == "video"
-        for stream in streams
-    ):
-        raise RuntimeError(
-            "Final MP4 has no video stream."
-        )
+    if not any(item.get("codec_type") == "video" for item in streams):
+        raise RuntimeError("Final MP4 has no video stream.")
 
-    if not any(
-        stream.get("codec_type") == "audio"
-        for stream in streams
-    ):
-        raise RuntimeError(
-            "Final MP4 has no audio stream."
-        )
+    if not any(item.get("codec_type") == "audio" for item in streams):
+        raise RuntimeError("Final MP4 has no audio stream.")
 
     log(
         f"[validate] duration={actual_duration:.2f}s "
@@ -447,90 +363,50 @@ def validate_output(
 
 def main() -> None:
     if not TIMELINE_PATH.is_file():
-        raise FileNotFoundError(
-            f"Timeline missing: {TIMELINE_PATH}"
-        )
+        raise FileNotFoundError(f"Timeline missing: {TIMELINE_PATH}")
 
-    timeline = json.loads(
-        TIMELINE_PATH.read_text(encoding="utf-8")
-    )
-
+    timeline = json.loads(TIMELINE_PATH.read_text(encoding="utf-8"))
     validate_inputs(timeline)
 
-    # Remove only generated segment files from the previous run.
     if SEGMENT_DIR.exists():
         shutil.rmtree(SEGMENT_DIR)
 
-    SEGMENT_DIR.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
+    SEGMENT_DIR.mkdir(parents=True, exist_ok=True)
 
     segment_paths = []
-    segments = timeline["segments"]
 
-    for position, segment in enumerate(
-        segments,
-        start=1,
-    ):
+    for position, segment in enumerate(timeline["segments"], start=1):
         segment_type = segment.get("type")
         index = int(segment["index"])
 
-        output_path = (
-            SEGMENT_DIR
-            / f"segment_{index:04d}.mp4"
-        )
+        output_path = SEGMENT_DIR / f"segment_{index:04d}.mp4"
 
         log(
-            f"[render] {position}/{len(segments)} "
+            f"[render] {position}/{len(timeline['segments'])} "
             f"type={segment_type} index={index}"
         )
 
         if segment_type == "pause":
-            build_pause_segment(
-                segment,
-                output_path,
-            )
-
+            build_pause_segment(segment, output_path)
         elif segment_type == "speech":
-            build_speech_segment(
-                segment,
-                output_path,
-            )
-
+            build_speech_segment(segment, output_path)
         else:
-            raise ValueError(
-                f"Unknown segment type: {segment_type}"
-            )
+            raise ValueError(f"Unknown segment type: {segment_type}")
 
-        if (
-            not output_path.is_file()
-            or output_path.stat().st_size == 0
-        ):
-            raise RuntimeError(
-                f"Rendered segment is empty: {output_path}"
-            )
+        if not output_path.is_file() or output_path.stat().st_size == 0:
+            raise RuntimeError(f"Rendered segment is empty: {output_path}")
 
         segment_paths.append(output_path)
 
     concatenate_segments(segment_paths)
+    validate_output(float(timeline["total_duration"]))
 
-    validate_output(
-        float(timeline["total_duration"])
-    )
-
-    log(
-        f"[done] Final podcast: {FINAL_OUTPUT}"
-    )
+    log(f"[done] Final podcast: {FINAL_OUTPUT}")
 
 
 if __name__ == "__main__":
     try:
         main()
     except Exception as exc:
-        print(
-            f"[fatal] {exc}",
-            file=sys.stderr,
-            flush=True,
-        )
+        print(f"[fatal] {exc}", file=sys.stderr, flush=True)
         raise
