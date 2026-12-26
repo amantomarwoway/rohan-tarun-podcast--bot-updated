@@ -1,3 +1,4 @@
+
 name: Build Rohan Tarun Podcast
 
 on:
@@ -62,7 +63,7 @@ jobs:
           test -s input/studio_bg.jpg
           test -s input/rohan_tarun_podcast.txt
           test -d input/assets
-          echo "Studio image, UTF-8 dialogue text and assets directory found."
+          echo "Studio image, dialogue text and assets directory found."
 
       - name: Clone Wav2Lip
         run: |
@@ -123,7 +124,16 @@ jobs:
           WAV2LIP_DIR: ${{ github.workspace }}/Wav2Lip
         run: python src/2_generate_lipsync.py
 
-      - name: Step 3 - Assemble studio video
+      - name: Step 4 - Detect character rigs
+        run: python src/4_detect_character_rigs.py
+
+      - name: Step 5 - Build audio-driven animation cues
+        run: python src/5_build_animation_pipeline.py
+
+      - name: Step 6 - Render character animation
+        run: python src/6_render_character_animation.py
+
+      - name: Step 3 - Assemble final studio video
         run: python src/3_assemble_studio_video.py
 
       - name: Verify final output
