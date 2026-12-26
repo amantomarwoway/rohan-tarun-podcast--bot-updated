@@ -1,4 +1,3 @@
-
 name: Build Rohan Tarun Podcast
 
 on:
@@ -65,6 +64,27 @@ jobs:
           test -d input/assets
           echo "Studio image, dialogue text and assets directory found."
 
+      # TTS cache is valid only for the exact dialogue, TTS code and dependencies.
+      - name: Restore TTS audio cache
+        id: tts-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: temp/audio
+          key: podcast-tts-v2-${{ hashFiles('input/rohan_tarun_podcast.txt', 'src/1_prepare_audio_and_subs.py', 'requirements.txt') }}
+
+      # Lip-sync cache additionally depends on the studio image and Wav2Lip code.
+      - name: Restore lip-sync cache
+        id: lipsync-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: temp/lipsync
+          key: podcast-lipsync-v2-${{ hashFiles('input/rohan_tarun_podcast.txt', 'input/studio_bg.jpg', 'src/1_prepare_audio_and_subs.py', 'src/2_generate_lipsync.py', 'requirements.txt') }}
+
+      - name: Show cache status
+        run: |
+          echo "TTS cache hit: ${{ steps.tts-cache.outputs.cache-hit }}"
+          echo "Lip-sync cache hit: ${{ steps.lipsync-cache.outputs.cache-hit }}"
+
       - name: Clone Wav2Lip
         run: |
           git clone --depth 1 \
@@ -119,7 +139,7 @@ jobs:
       - name: Step 1 - Prepare dialogue audio and timeline
         run: python src/1_prepare_audio_and_subs.py
 
-      - name: Step 2 - Generate fresh speaker lip-sync
+      - name: Step 2 - Reuse or generate speaker lip-sync
         env:
           WAV2LIP_DIR: ${{ github.workspace }}/Wav2Lip
         run: python src/2_generate_lipsync.py
@@ -144,6 +164,21 @@ jobs:
             -show_entries format=duration,size \
             -of default=noprint_wrappers=1 \
             output/final_podcast.mp4
+
+      # Save caches only after the complete pipeline succeeds.
+      - name: Save TTS audio cache
+        if: success() && steps.tts-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: temp/audio
+          key: podcast-tts-v2-${{ hashFiles('input/rohan_tarun_podcast.txt', 'src/1_prepare_audio_and_subs.py', 'requirements.txt') }}
+
+      - name: Save lip-sync cache
+        if: success() && steps.lipsync-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: temp/lipsync
+          key: podcast-lipsync-v2-${{ hashFiles('input/rohan_tarun_podcast.txt', 'input/studio_bg.jpg', 'src/1_prepare_audio_and_subs.py', 'src/2_generate_lipsync.py', 'requirements.txt') }}
 
       - name: Upload final video
         uses: actions/upload-artifact@v4
