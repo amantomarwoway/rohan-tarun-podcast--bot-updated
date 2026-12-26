@@ -1,4 +1,4 @@
-```yaml
+
 name: Build Rohan Tarun Podcast
 
 on:
@@ -216,4 +216,3 @@ jobs:
             echo "Output is >= 100 MB; skipping repository commit."
             echo "Download it from the workflow artifact."
           fi
-```
